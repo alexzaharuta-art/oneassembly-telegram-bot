@@ -5,41 +5,54 @@ import { readJson, writeJson } from "./storage.mjs";
 let activeSession = null;
 
 export async function checkMarketplace() {
+  const maxAttempts = 2;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await checkMarketplaceOnce();
+    } catch (error) {
+      await resetMarketplaceSession();
+      if (attempt === maxAttempts || isAuthenticationError(error)) throw error;
+
+      console.warn(
+        `[${new Date().toISOString()}] Marketplace check attempt ${attempt} failed: ${error.message}. Retrying with a fresh browser.`
+      );
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  }
+}
+
+async function checkMarketplaceOnce() {
   const { context, page } = await getMarketplaceSession();
   page.setDefaultTimeout(config.checkTimeoutMs);
   page.setDefaultNavigationTimeout(config.checkTimeoutMs);
-  try {
-    await withTimeout(loginWithCredentials(page), config.checkTimeoutMs, "Проверка входа зависла и была остановлена");
+  await withTimeout(loginWithCredentials(page), config.checkTimeoutMs, "Проверка входа зависла и была остановлена");
 
-    const products = await withTimeout(
-      extractAllProducts(page),
-      config.checkTimeoutMs,
-      "Проверка маркетплейса зависла и была остановлена"
-    );
-    if (!products.length) {
-      const title = await page.title().catch(() => "");
-      const url = page.url();
-      if (/login\.oneassembly\.com|recaptcha\.net|auth0\.com/i.test(url)) {
-        throw new Error("OneAssembly открыл страницу входа вместо маркетплейса. Обнови сессию: npm run auth, затем npm run print-session-env и замени ONEASSEMBLY_STORAGE_STATE_BASE64 в Railway.");
-      }
-      throw new Error(`No products found. Page title: ${title || "unknown"}. URL: ${url}`);
+  const products = await withTimeout(
+    extractAllProducts(page),
+    config.checkTimeoutMs,
+    "Проверка маркетплейса зависла и была остановлена"
+  );
+  if (!products.length) {
+    const title = await page.title().catch(() => "");
+    const url = page.url();
+    if (/login\.oneassembly\.com|recaptcha\.net|auth0\.com/i.test(url)) {
+      throw new Error("OneAssembly открыл страницу входа вместо маркетплейса. Обнови сессию: npm run auth, затем npm run print-session-env и замени ONEASSEMBLY_STORAGE_STATE_BASE64 в Railway.");
     }
-
-    await withTimeout(saveStorageState(context), 15000, "Сохранение сессии заняло слишком много времени").catch((error) => {
-      console.warn(`Could not save browser session: ${error.message}`);
-    });
-
-    const current = Object.fromEntries(products.map((product) => [product.id, product]));
-    const previous = await readJson(config.productsFile, null);
-    const isInitialBaseline = !previous;
-    const changes = previous ? findNewOrRepricedProducts(previous, current) : [];
-
-    await writeJson(config.productsFile, current);
-    return { products, changes, isInitialBaseline };
-  } catch (error) {
-    await resetMarketplaceSession();
-    throw error;
+    throw new Error(`No products found. Page title: ${title || "unknown"}. URL: ${url}`);
   }
+
+  await withTimeout(saveStorageState(context), 15000, "Сохранение сессии заняло слишком много времени").catch((error) => {
+    console.warn(`Could not save browser session: ${error.message}`);
+  });
+
+  const current = Object.fromEntries(products.map((product) => [product.id, product]));
+  const previous = await readJson(config.productsFile, null);
+  const isInitialBaseline = !previous;
+  const changes = previous ? findNewOrRepricedProducts(previous, current) : [];
+
+  await writeJson(config.productsFile, current);
+  return { products, changes, isInitialBaseline };
 }
 
 async function getMarketplaceSession() {
@@ -79,6 +92,10 @@ function withTimeout(promise, timeoutMs, message) {
   });
 
   return Promise.race([promise, timer]).finally(() => clearTimeout(timeout));
+}
+
+function isAuthenticationError(error) {
+  return /повторный вход|recaptcha|captcha|login|auth/i.test(error?.message || "");
 }
 
 function findNewOrRepricedProducts(previous, current) {
