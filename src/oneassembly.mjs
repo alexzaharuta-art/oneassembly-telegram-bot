@@ -3,19 +3,50 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { chromium } from "playwright";
 import { config } from "./config.mjs";
+import { atomicWriteJson, captureSession, sanitizeSession } from "./session-state.mjs";
 
 export async function openMarketplace({ headed = false } = {}) {
   await mkdir(config.dataDir, { recursive: true });
   await restoreStorageStateFromEnv();
-  const browser = await launchBrowser({ headed });
-  const contextOptions = {};
-  if (existsSync(config.storageStateFile)) {
-    contextOptions.storageState = config.storageStateFile;
+  const context = await launchBrowser({ headed });
+  const browser = context.browser();
+  try {
+    const markerFile = `${config.browserProfileDir}/session-import.sha256`;
+    const importedHash = await readFile(markerFile, "utf8").catch(() => "");
+    let tabState = {};
+    if (existsSync(config.storageStateFile)) {
+      const state = sanitizeSession(JSON.parse(await readFile(config.storageStateFile, "utf8")));
+      const sourceHash = await readFile(`${config.storageStateFile}.bootstrap.sha256`, "utf8").catch(() => "local");
+      tabState = state.sessionStorage;
+      if (importedHash !== sourceHash) {
+        await context.setStorageState({ cookies: state.cookies, origins: state.origins });
+        await writeFile(markerFile, sourceHash, { mode: 0o600 });
+        console.log("OneAssembly session imported into persistent browser profile.");
+      } else {
+        // Chromium may drop session cookies on close; keep newer profile cookies.
+        const current = await context.cookies();
+        const key = (cookie) => `${cookie.domain}|${cookie.path}|${cookie.name}|${cookie.partitionKey || ""}`;
+        const present = new Set(current.map(key));
+        const missing = state.cookies.filter((cookie) => !present.has(key(cookie)) && (cookie.expires === -1 || cookie.expires > Date.now() / 1000));
+        if (missing.length) await context.addCookies(missing);
+      }
+    }
+    await context.addInitScript((saved) => {
+      const values = saved[location.origin];
+      if (values && !sessionStorage.getItem("__oneassembly_restored")) {
+        for (const [key, value] of Object.entries(values)) {
+          if (sessionStorage.getItem(key) === null) sessionStorage.setItem(key, value);
+        }
+        sessionStorage.setItem("__oneassembly_restored", "1");
+      }
+    }, tabState);
+    const page = context.pages()[0] || await context.newPage();
+    await page.goto(config.marketplaceUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+    return { browser, context, page };
+  } catch (error) {
+    await context.close().catch(() => {});
+    throw error;
   }
-  const context = await browser.newContext(contextOptions);
-  const page = await context.newPage();
-  await page.goto(config.marketplaceUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-  return { browser, context, page };
 }
 
 async function launchBrowser({ headed }) {
@@ -38,7 +69,7 @@ async function launchBrowser({ headed }) {
   let lastError;
   for (let attempt = 1; attempt <= launchOptions.length; attempt += 1) {
     try {
-      return await chromium.launch(launchOptions[attempt - 1]);
+      return await chromium.launchPersistentContext(config.browserProfileDir, launchOptions[attempt - 1]);
     } catch (error) {
       lastError = error;
       console.warn(`Browser launch attempt ${attempt} failed: ${error.message}`);
@@ -70,12 +101,12 @@ export async function syncStorageStateFromEnv({ storageStateBase64, storageState
   let body = "";
   try {
     body = Buffer.from(encodedState, "base64").toString("utf8");
-    JSON.parse(body);
+    body = JSON.stringify(sanitizeSession(JSON.parse(body)));
   } catch {
     throw new Error("ONEASSEMBLY_STORAGE_STATE_BASE64 в Railway заполнен неправильно. Обнови сессию на Mac через npm run auth, потом скопируй значение командой: npm run print-session-env | tail -n 1 | pbcopy");
   }
 
-  await writeFile(storageStateFile, body, "utf8");
+  await atomicWriteJson(storageStateFile, JSON.parse(body));
   await writeFile(markerFile, `${sourceHash}\n`, "utf8");
   return true;
 }
@@ -91,24 +122,54 @@ export async function loginWithCredentials(page) {
   await emailInput.fill(config.email);
   await passwordInput.fill(config.password);
   await page.locator('button[type="submit"], button:has-text("Log in"), button:has-text("Sign in")').first().click();
-  await page.waitForLoadState("networkidle", { timeout: 60000 }).catch(() => {});
-  await saveStorageState(page.context());
+  await page.waitForLoadState("domcontentloaded", { timeout: 60000 }).catch(() => {});
+  await page.waitForFunction(() =>
+    document.body?.innerText?.includes("Purchase Price:") ||
+    /invalid (email|password|credentials)|incorrect password|verify you are human|verify you're human/i.test(document.body?.innerText || ""),
+    undefined, { timeout: 20000 }
+  ).catch(() => {});
+  await waitForMarketplace(page);
+  await saveStorageState(page.context(), page);
   return true;
 }
 
-export async function saveStorageState(context) {
-  try {
-    await context.storageState({ path: config.storageStateFile });
-  } catch (error) {
-    console.warn(`Could not save browser session: ${error.message}`);
-  }
+export async function saveStorageState(context, page) {
+  const target = page || context.pages().find((candidate) => candidate.url().startsWith(config.marketplaceUrl));
+  if (!target) throw new Error("Cannot save session without a verified marketplace page.");
+  await waitForMarketplace(target);
+  await atomicWriteJson(config.storageStateFile, await captureSession(context));
 }
 
 export async function assertMarketplaceSession(page) {
-  const url = page.url();
-  if (/login\.oneassembly\.com|recaptcha\.net|auth0\.com/i.test(url)) {
-    throw new Error("OneAssembly запросил повторный вход или reCAPTCHA. Нужно обновить сессию: запусти npm run auth на Mac, затем обнови ONEASSEMBLY_STORAGE_STATE_BASE64 в Railway.");
-  }
+  const status = await page.evaluate(() => {
+    const text = document.body?.innerText || "";
+    const visible = (selector) => [...document.querySelectorAll(selector)].some((el) => el.getClientRects().length);
+    if (/Purchase Price:/.test(text) && location.hostname === "app.oneassembly.com") return "authenticated";
+    if (/recaptcha\.net$/i.test(location.hostname) || /verify you are human|verify you're human|unusual traffic|complete the captcha/i.test(text) || visible('iframe[src*="bframe"]')) return "captcha";
+    if (/invalid (email|password|credentials)|wrong (email|password)|incorrect password/i.test(text)) return "credentials";
+    if (/login\.oneassembly\.com|auth0\.com/i.test(location.hostname) || visible('input[type="password"]')) return "login";
+    return "loading";
+  });
+  if (status === "authenticated" || status === "loading") return status;
+  const messages = {
+    captcha: "OneAssembly CAPTCHA: требуется ручное подтверждение через скрипт обновления сессии.",
+    credentials: "OneAssembly auth: сайт отклонил данные входа. Проверьте логин и пароль.",
+    login: "OneAssembly auth: требуется повторный вход. Обновите сессию через reauth-railway.command."
+  };
+  const error = new Error(messages[status]);
+  error.code = `ONEASSEMBLY_${status.toUpperCase()}`;
+  throw error;
+}
+
+export async function waitForMarketplace(page) {
+  await page.waitForFunction(() =>
+    document.body?.innerText?.includes("Purchase Price:") ||
+    document.querySelector('input[type="password"]') ||
+    /verify you are human|verify you're human|invalid (email|password|credentials)/i.test(document.body?.innerText || ""),
+    undefined, { timeout: 20000 }
+  ).catch(() => {});
+  const status = await assertMarketplaceSession(page);
+  if (status !== "authenticated") throw new Error("OneAssembly marketplace did not confirm successful login; session was not saved.");
 }
 
 export async function extractProducts(page) {

@@ -42,7 +42,7 @@ async function checkMarketplaceOnce() {
     throw new Error(`No products found. Page title: ${title || "unknown"}. URL: ${url}`);
   }
 
-  await withTimeout(saveStorageState(context), 15000, "Сохранение сессии заняло слишком много времени").catch((error) => {
+  await withTimeout(saveStorageState(context, page), 30000, "Сохранение сессии заняло слишком много времени").catch((error) => {
     console.warn(`Could not save browser session: ${error.message}`);
   });
 

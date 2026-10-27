@@ -8,8 +8,8 @@ import { syncStorageStateFromEnv } from "../src/oneassembly.mjs";
 test("Railway session bootstrap does not overwrite a refreshed volume session", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "oneassembly-session-"));
   const storageStateFile = join(dataDir, "oneassembly-session.json");
-  const initialState = JSON.stringify({ cookies: [{ name: "session", value: "initial" }] });
-  const refreshedState = JSON.stringify({ cookies: [{ name: "session", value: "refreshed" }] });
+  const initialState = JSON.stringify({ cookies: [{ name: "session", value: "initial", domain: "app.oneassembly.com" }], origins: [], sessionStorage: {} });
+  const refreshedState = JSON.stringify({ cookies: [{ name: "session", value: "refreshed", domain: "app.oneassembly.com" }], origins: [], sessionStorage: {} });
   const storageStateBase64 = Buffer.from(initialState, "utf8").toString("base64");
 
   try {
@@ -32,8 +32,8 @@ test("Railway session bootstrap does not overwrite a refreshed volume session", 
 test("a changed Railway session is applied once", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "oneassembly-session-"));
   const storageStateFile = join(dataDir, "oneassembly-session.json");
-  const firstState = JSON.stringify({ cookies: [{ name: "session", value: "first" }] });
-  const secondState = JSON.stringify({ cookies: [{ name: "session", value: "second" }] });
+  const firstState = JSON.stringify({ cookies: [{ name: "session", value: "first", domain: "app.oneassembly.com" }], origins: [], sessionStorage: {} });
+  const secondState = JSON.stringify({ cookies: [{ name: "session", value: "second", domain: "app.oneassembly.com" }], origins: [], sessionStorage: {} });
 
   try {
     await syncStorageStateFromEnv({

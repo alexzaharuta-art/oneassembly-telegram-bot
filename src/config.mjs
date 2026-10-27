@@ -15,6 +15,7 @@ export const config = {
   root,
   dataDir: resolveFromRoot(env("BOT_DATA_DIR", "./data")),
   storageStateFile: join(resolveFromRoot(env("BOT_DATA_DIR", "./data")), "oneassembly-session.json"),
+  browserProfileDir: join(resolveFromRoot(env("BOT_DATA_DIR", "./data")), "oneassembly-browser-profile"),
   productsFile: join(resolveFromRoot(env("BOT_DATA_DIR", "./data")), "products.json"),
   telegramToken: env("TELEGRAM_BOT_TOKEN"),
   telegramChatId: env("TELEGRAM_CHAT_ID"),

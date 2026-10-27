@@ -1,9 +1,21 @@
 import { config, requireTelegramConfig } from "./config.mjs";
-import { checkMarketplace } from "./monitor.mjs";
+import { checkMarketplace, closeMarketplaceSession } from "./monitor.mjs";
 import { sendTelegramMessage, getTelegramUpdates, setTelegramCommands, escapeHtml } from "./telegram.mjs";
 import { formatProductMessage } from "./format-message.mjs";
 
 requireTelegramConfig();
+
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const deadline = setTimeout(() => process.exit(1), 15000);
+  deadline.unref();
+  await closeMarketplaceSession();
+  process.exit(0);
+}
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);
 
 const snapshotCommands = new Set(["/snapshot", "/stock", "/list", "/products", "/all"]);
 
@@ -110,7 +122,7 @@ async function pollTelegramCommands() {
       await getTelegramUpdates(updateOffset).catch((error) => {
         console.error(`Could not confirm the restart command: ${error.message}`);
       });
-      setTimeout(() => process.exit(0), 750);
+      setTimeout(shutdown, 750);
     }
   } catch (error) {
     console.error(`Could not read Telegram commands: ${error.message}`);

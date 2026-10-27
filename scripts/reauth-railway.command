@@ -1,12 +1,19 @@
 #!/bin/bash
 
-set -e
+set -euo pipefail
 
-PROJECT_DIR="/Users/sasha/Documents/New project/oneassembly-telegram-bot"
-SESSION_FILE="$PROJECT_DIR/data/oneassembly-session.json"
+PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 cd "$PROJECT_DIR"
 
+trap 'if [ $? -ne 0 ]; then echo "Refresh failed. Read the error above; your saved session is still on this Mac."; read -r -p "Press Enter to close..."; fi' EXIT
+RAILWAY=(npx --yes @railway/cli@5.71.0)
+echo "Checking Railway login before opening OneAssembly..."
+if ! "${RAILWAY[@]}" whoami >/dev/null 2>&1; then
+  "${RAILWAY[@]}" login
+  "${RAILWAY[@]}" whoami >/dev/null
+fi
+"${RAILWAY[@]}" link --project 2c226a5d-eb7d-432e-a754-73f764d5eed3 --environment production --service oneassembly-telegram-bot
 echo "OneAssembly bot session refresh"
 echo "1. Log in in the browser and complete CAPTCHA if requested."
 echo "2. Wait for Marketplace to load."
@@ -15,21 +22,16 @@ echo
 
 npm run auth
 
-if [ ! -s "$SESSION_FILE" ]; then
-  echo "Session file was not created. Railway was not changed."
-  read -r -p "Press Enter to close..."
-  exit 1
-fi
-
 echo
 echo "Uploading the new session to Railway..."
-base64 < "$SESSION_FILE" \
-  | tr -d '\n' \
-  | npx --yes @railway/cli variable set ONEASSEMBLY_STORAGE_STATE_BASE64 \
+export REFRESH_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+node src/print-session-env.mjs \
+  | "${RAILWAY[@]}" variable set ONEASSEMBLY_STORAGE_STATE_BASE64 \
       --stdin \
       --service oneassembly-telegram-bot \
       --environment production
 
 echo
-echo "Done. Railway is restarting the bot. It normally takes 2-5 minutes."
+echo "Session uploaded. Waiting for a successful marketplace check..."
+node scripts/verify-railway.mjs
 read -r -p "Press Enter to close..."
