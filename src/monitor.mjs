@@ -1,4 +1,5 @@
 import { config } from "./config.mjs";
+import { isMarketplaceAccessDenied, marketplaceHttpError, navigateMarketplace } from "./marketplace-http.mjs";
 import { openMarketplace, loginWithCredentials, extractAllProducts, saveStorageState } from "./oneassembly.mjs";
 import { readJson, writeJson } from "./storage.mjs";
 
@@ -12,7 +13,7 @@ export async function checkMarketplace() {
       return await checkMarketplaceOnce();
     } catch (error) {
       await resetMarketplaceSession();
-      if (attempt === maxAttempts || isAuthenticationError(error)) throw error;
+      if (attempt === maxAttempts || isMarketplaceAccessDenied(error) || isAuthenticationError(error)) throw error;
 
       console.warn(
         `[${new Date().toISOString()}] Marketplace check attempt ${attempt} failed: ${error.message}. Retrying with a fresh browser.`
@@ -23,7 +24,7 @@ export async function checkMarketplace() {
 }
 
 async function checkMarketplaceOnce() {
-  const { context, page } = await getMarketplaceSession();
+  const { context, page, httpStatus } = await getMarketplaceSession();
   page.setDefaultTimeout(config.checkTimeoutMs);
   page.setDefaultNavigationTimeout(config.checkTimeoutMs);
   await withTimeout(loginWithCredentials(page), config.checkTimeoutMs, "Проверка входа зависла и была остановлена");
@@ -35,11 +36,13 @@ async function checkMarketplaceOnce() {
   );
   if (!products.length) {
     const title = await page.title().catch(() => "");
+    const accessError = marketplaceHttpError(httpStatus, title);
+    if (accessError) throw accessError;
     const url = page.url();
     if (/login\.oneassembly\.com|recaptcha\.net|auth0\.com/i.test(url)) {
       throw new Error("OneAssembly открыл страницу входа вместо маркетплейса. Обнови сессию: npm run auth, затем npm run print-session-env и замени ONEASSEMBLY_STORAGE_STATE_BASE64 в Railway.");
     }
-    throw new Error(`No products found. Page title: ${title || "unknown"}. URL: ${url}`);
+    throw new Error(`No products found. HTTP status: ${httpStatus ?? "unknown"}. Page title: ${title || "unknown"}. URL: ${url}`);
   }
 
   await withTimeout(saveStorageState(context, page), 30000, "Сохранение сессии заняло слишком много времени").catch((error) => {
@@ -60,10 +63,7 @@ async function getMarketplaceSession() {
     activeSession?.browser?.isConnected() &&
     !activeSession.page.isClosed()
   ) {
-    await activeSession.page.goto(config.marketplaceUrl, {
-      waitUntil: "domcontentloaded",
-      timeout: config.checkTimeoutMs
-    });
+    activeSession.httpStatus = await navigateMarketplace(activeSession.page, config.marketplaceUrl, config.checkTimeoutMs);
     return activeSession;
   }
 

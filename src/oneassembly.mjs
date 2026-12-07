@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { chromium } from "playwright";
 import { config } from "./config.mjs";
+import { navigateMarketplace } from "./marketplace-http.mjs";
 import { atomicWriteJson, captureSession, sanitizeSession } from "./session-state.mjs";
 
 export async function openMarketplace({ headed = false } = {}) {
@@ -41,8 +42,8 @@ export async function openMarketplace({ headed = false } = {}) {
       }
     }, tabState);
     const page = context.pages()[0] || await context.newPage();
-    await page.goto(config.marketplaceUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-    return { browser, context, page };
+    const httpStatus = await navigateMarketplace(page, config.marketplaceUrl, 60000);
+    return { browser, context, page, httpStatus };
   } catch (error) {
     await context.close().catch(() => {});
     throw error;

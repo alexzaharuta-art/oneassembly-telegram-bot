@@ -1,4 +1,5 @@
 import { config, requireTelegramConfig } from "./config.mjs";
+import { isMarketplaceAccessDenied } from "./marketplace-http.mjs";
 import { checkMarketplace, closeMarketplaceSession } from "./monitor.mjs";
 import { sendTelegramMessage, getTelegramUpdates, setTelegramCommands, escapeHtml } from "./telegram.mjs";
 import { formatProductMessage } from "./format-message.mjs";
@@ -54,6 +55,7 @@ function scheduleNextCheck() {
 }
 
 async function runCheck() {
+  if (pausedUntil === Infinity) return;
   if (Date.now() < pausedUntil) {
     console.log(`[${new Date().toISOString()}] OneAssembly auth cooldown active. Skipping check until ${new Date(pausedUntil).toISOString()}.`);
     return;
@@ -93,9 +95,7 @@ async function runCheck() {
     }
   } catch (error) {
     console.error(error);
-    if (isAuthError(error)) {
-      pausedUntil = Date.now() + config.authErrorCooldownMs;
-    }
+    pauseAfterMarketplaceError(error);
     if (error.message !== lastErrorMessage) {
       lastErrorMessage = error.message;
       await safeSendTelegramMessage(`Ошибка проверки OneAssembly:\n${escapeHtml(error.message)}`);
@@ -178,7 +178,9 @@ async function sendManualSnapshot() {
     return;
   }
   if (Date.now() < pausedUntil) {
-    await safeSendTelegramMessage("Сейчас OneAssembly просит повторный вход/CAPTCHA. Обнови сессию, потом снова отправь /snapshot.");
+    await safeSendTelegramMessage(pausedUntil === Infinity
+      ? "OneAssembly отклонил доступ к каталогу. Повторные проверки отключены. Когда доступ восстановится, отправь /check."
+      : "Сейчас OneAssembly просит повторный вход/CAPTCHA. Обнови сессию, потом снова отправь /snapshot.");
     return;
   }
 
@@ -199,9 +201,8 @@ async function sendManualSnapshot() {
     }
   } catch (error) {
     console.error(error);
-    if (isAuthError(error)) {
-      pausedUntil = Date.now() + config.authErrorCooldownMs;
-    }
+    lastErrorMessage = error.message;
+    pauseAfterMarketplaceError(error);
     await safeSendTelegramMessage(`Ошибка ручной выгрузки OneAssembly:\n${escapeHtml(error.message)}`);
   } finally {
     running = false;
@@ -230,8 +231,9 @@ function formatStatus() {
   } else if (lastCheckAt) {
     lines.push(`Последняя попытка: ${formatAge(lastCheckAt)}`);
   }
-  if (nextCheckAt) lines.push(`Следующая проверка: примерно через ${formatRemaining(nextCheckAt)}`);
-  if (pausedUntil > Date.now()) lines.push(`Пауза после ошибки входа: ещё ${formatRemaining(pausedUntil)}`);
+  if (pausedUntil === Infinity) lines.push("Автопроверки приостановлены: OneAssembly отклонил доступ. Для ручной попытки: /check.");
+  else if (pausedUntil > Date.now()) lines.push(`Пауза после ошибки входа: ещё ${formatRemaining(pausedUntil)}`);
+  else if (nextCheckAt) lines.push(`Следующая проверка: примерно через ${formatRemaining(nextCheckAt)}`);
   if (lastErrorMessage) lines.push(`Последняя ошибка: ${escapeHtml(lastErrorMessage)}`);
   return lines.join("\n");
 }
@@ -261,8 +263,13 @@ async function safeSetTelegramCommands() {
   }
 }
 
-function isAuthError(error) {
-  return /повторный вход|recaptcha|captcha|login|auth/i.test(error.message || "");
+function pauseAfterMarketplaceError(error) {
+  if (isMarketplaceAccessDenied(error)) {
+    pausedUntil = Infinity;
+    console.warn("OneAssembly automatic checks suspended after access denial. Awaiting /check.");
+  } else if (/повторный вход|recaptcha|captcha|login|auth/i.test(error.message || "")) {
+    pausedUntil = Date.now() + config.authErrorCooldownMs;
+  }
 }
 
 async function safeSendTelegramMessage(message) {
